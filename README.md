@@ -352,6 +352,7 @@ There are [60 small tasks to pick from](https://github.com/scalingwolf/db-aimirr
 <a href="https://github.com/Muzzammilmuzzu"><img src="https://github.com/Muzzammilmuzzu.png?size=96" width="48" height="48" alt="Muzzammilmuzzu" title="Muzzammilmuzzu"></a>
 <a href="https://github.com/AVINKUMARS"><img src="https://github.com/AVINKUMARS.png?size=96" width="48" height="48" alt="AVINKUMARS" title="AVINKUMARS"></a>
 <a href="https://github.com/wilsonccccc"><img src="https://github.com/wilsonccccc.png?size=96" width="48" height="48" alt="wilsonccccc" title="wilsonccccc"></a>
+<a href="https://github.com/moaedsamer"><img src="https://github.com/moaedsamer.png?size=96" width="48" height="48" alt="moaedsamer" title="moaedsamer"></a>
 
 Everyone whose pull request is merged is added here.
 
