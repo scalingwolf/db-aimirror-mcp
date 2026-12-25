@@ -43,9 +43,46 @@ function indexColumns(filter, columns) {
   return [...eq, ...(first ? [first] : [])].slice(0, 4);
 }
 
+// Index of the ')' that closes the '(' at position open, or -1. Quoted text is skipped.
+function closeAt(s, open) {
+  let depth = 0;
+  let quote = false;
+  for (let i = open; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) { if (ch === "'") quote = false; } else if (ch === "'") quote = true;
+    else if (ch === '(') depth++;
+    else if (ch === ')' && --depth === 0) return i;
+  }
+  return -1;
+}
+
+// Splits a filter at its top-level OR. Each alternative needs its own index,
+// because a single (a, b) index cannot serve "a = 1 OR b = 2" for the b half.
+function disjuncts(filter) {
+  let s = filter.trim();
+  while (s.startsWith('(') && closeAt(s, 0) === s.length - 1) s = s.slice(1, -1).trim();
+  const parts = [];
+  let depth = 0;
+  let quote = false;
+  let start = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) { if (ch === "'") quote = false; } else if (ch === "'") quote = true;
+    else if (ch === '(') depth++;
+    else if (ch === ')') depth--;
+    else if (depth === 0 && s.startsWith(' OR ', i)) { parts.push(s.slice(start, i)); start = i + 4; i += 3; }
+  }
+  parts.push(s.slice(start));
+  return parts;
+}
+
+// Below this many rows PostgreSQL reads the table in one step and would not use an index. Same cutoff as explain in src/mirror/insight.js.
+const SMALL_TABLE_ROWS = 5000;
+
 export async function indexIdeas(sql, params) {
   const plan = await planOf(sql, params);
   const suggestions = [];
+  const skipped = [];
   for (const node of walk(plan)) {
     if (node['Node Type'] !== 'Seq Scan' || !node.Filter) continue;
     const [table] = await rows(`SELECT n.nspname AS schema, c.reltuples::bigint AS rows, array_agg(a.attname::text) AS columns
@@ -53,12 +90,25 @@ export async function indexIdeas(sql, params) {
       WHERE c.relname = $1 AND pg_table_is_visible(c.oid) OR c.oid = to_regclass($2)
       GROUP BY 1, 2 LIMIT 1`, [node['Relation Name'], sql.match(new RegExp(`"?\\w+"?\\."?${node['Relation Name']}"?`, 'i'))?.[0] ?? '']);
     if (!table) continue;
-    const columns = indexColumns(node.Filter, new Set(table.columns));
-    if (!columns.length) continue;
-    suggestions.push({
-      table: `${table.schema}.${node['Relation Name']}`, table_rows: table.rows, expected_matches: node['Plan Rows'], filter: node.Filter,
-      statement: `CREATE INDEX CONCURRENTLY ON ${ident(table.schema)}.${ident(node['Relation Name'])} (${columns.map(ident).join(', ')})`,
-    });
+    const name = `${table.schema}.${node['Relation Name']}`;
+    // reltuples is -1 when the table has never been analyzed; its size is unknown, so it still gets a suggestion.
+    const estimated = Number(table.rows);
+    if (estimated >= 0 && estimated < SMALL_TABLE_ROWS) {
+      if (!skipped.some((s) => s.table === name)) skipped.push({ table: name, estimated_rows: estimated });
+      continue;
+    }
+    const seen = new Set();
+    for (const part of disjuncts(node.Filter)) {
+      const columns = indexColumns(part, new Set(table.columns));
+      if (!columns.length) continue;
+      const statement = `CREATE INDEX CONCURRENTLY ON ${ident(table.schema)}.${ident(node['Relation Name'])} (${columns.map(ident).join(', ')})`;
+      if (seen.has(statement)) continue;
+      seen.add(statement);
+      suggestions.push({
+        table: name, table_rows: table.rows, expected_matches: node['Plan Rows'], filter: node.Filter,
+        statement,
+      });
+    }
   }
   const [hypo] = await rows(`SELECT quote_ident(n.nspname) AS schema FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace WHERE extname = 'hypopg'`);
   if (hypo) {
@@ -76,7 +126,7 @@ export async function indexIdeas(sql, params) {
       }
     }
   }
-  return { plan, suggestions, hypo };
+  return { plan, suggestions, skipped, hypo };
 }
 
 export function register(mcp) {
@@ -135,13 +185,19 @@ export function register(mcp) {
     'suggest_indexes',
     'Suggest indexes for one slow query. The query is planned, not run, and no index is created. Use explain to see the plan itself, and database_doctor to find missing indexes without a query. '
     + 'Returns the current cost and, for each table that is read in full with a filter, the CREATE INDEX statement. An empty list means that no such table was found. '
+    + 'Tables with fewer than 5,000 rows get no suggestion, and the note says why. '
     + 'With the hypopg extension each idea is also tested, with the cost before and after. Without it the ideas are untested, and a note says so.',
     { sql: z.string().describe('One complete statement, usually a SELECT, with real values instead of $1. The values can change the plan.') },
     guarded('suggest_indexes', async ({ sql }) => {
-      const { plan, suggestions, hypo } = await indexIdeas(sql);
+      const { plan, suggestions, skipped, hypo } = await indexIdeas(sql);
+      const notes = [];
+      if (!hypo) notes.push('Suggestions come from the filters in the plan and were not tested. Install hypopg to test them without building an index.');
+      if (skipped.length) {
+        notes.push(`No index suggested for ${skipped.map((s) => s.table).join(', ')}: the table has fewer than 5,000 rows, so PostgreSQL reads it in one step and would not use an index.`);
+      }
       return ok({
-        current_cost: plan['Total Cost'], suggestions,
-        note: hypo ? undefined : 'Suggestions come from the filters in the plan and were not tested. Install hypopg to test them without building an index.',
+        current_cost: plan['Total Cost'], suggestions, skipped,
+        note: notes.join(' ') || undefined,
       });
     }),
   );

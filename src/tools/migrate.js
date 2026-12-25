@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { err, ok } from '../toolkit/common.js';
+import { err, ident, ok } from '../toolkit/common.js';
 
 // Known migration tables we'll probe.
 const MIGRATION_TABLES = [
@@ -42,9 +42,9 @@ export function register(mcp, db, { allowWrites = false } = {}) {
             probed.push({ ...cand, found: false });
             continue;
           }
-          const cols = [`"${cand.versionCol}" AS version`];
-          if (cand.nameCol) cols.push(`"${cand.nameCol}" AS name`);
-          const sql = `SELECT ${cols.join(', ')} FROM "${cand.schema}"."${cand.table}" ORDER BY 1 DESC LIMIT ${limit};`;
+          const cols = [`${ident(cand.versionCol)} AS version`];
+          if (cand.nameCol) cols.push(`${ident(cand.nameCol)} AS name`);
+          const sql = `SELECT ${cols.join(', ')} FROM ${ident(cand.schema)}.${ident(cand.table)} ORDER BY 1 DESC LIMIT ${limit};`;
           const r = await db.query(sql);
           probed.push({ ...cand, found: true, count: r.rowCount, rows: r.rows });
         }
@@ -74,7 +74,7 @@ export function register(mcp, db, { allowWrites = false } = {}) {
           // Fall back to single-shot if pool is not exposed.
           if (record) {
             await db.query(
-              `BEGIN; ${sql}; INSERT INTO "${tracking_schema}"."${tracking_table}" (version, name, statements) VALUES ($1, $2, ARRAY[$3]) ON CONFLICT (version) DO NOTHING; COMMIT;`,
+              `BEGIN; ${sql}; INSERT INTO ${ident(tracking_schema)}.${ident(tracking_table)} (version, name, statements) VALUES ($1, $2, ARRAY[$3]) ON CONFLICT (version) DO NOTHING; COMMIT;`,
               [version, name || null, sql],
             );
           } else {
@@ -94,7 +94,7 @@ export function register(mcp, db, { allowWrites = false } = {}) {
           );
           if (tracked.rows[0].yes) {
             const done = await client.query(
-              `SELECT 1 FROM "${tracking_schema}"."${tracking_table}" WHERE version::text = $1`,
+              `SELECT 1 FROM ${ident(tracking_schema)}.${ident(tracking_table)} WHERE version::text = $1`,
               [version],
             );
             if (done.rowCount) throw new Error(`version ${version} is already recorded, so its SQL was not run`);
@@ -118,7 +118,7 @@ export function register(mcp, db, { allowWrites = false } = {}) {
           if (colNames.includes('statements')) { insertCols.push('statements'); insertVals.push([sql]); }
           const placeholders = insertVals.map((_, i) => `$${i + 1}`).join(', ');
           await client.query(
-            `INSERT INTO "${tracking_schema}"."${tracking_table}" (${insertCols.map((c) => `"${c}"`).join(', ')})
+            `INSERT INTO ${ident(tracking_schema)}.${ident(tracking_table)} (${insertCols.map(ident).join(', ')})
              VALUES (${placeholders});`,
             insertVals,
           );
@@ -161,7 +161,7 @@ export function register(mcp, db, { allowWrites = false } = {}) {
           return err(`Tracking table ${tracking_schema}.${tracking_table} not found.`);
         }
         const r = await db.query(
-          `SELECT "${version_column}" AS version FROM "${tracking_schema}"."${tracking_table}";`,
+          `SELECT ${ident(version_column)} AS version FROM ${ident(tracking_schema)}.${ident(tracking_table)};`,
         );
         const applied = new Set(r.rows.map((row) => String(row.version)));
         const pending = expected.filter((e) => !applied.has(String(e.version)));
@@ -196,10 +196,10 @@ export function register(mcp, db, { allowWrites = false } = {}) {
           [tracking_schema, tracking_table],
         );
         const colNames = cols.rows.map((c) => c.column_name);
-        const select = [`"${version_column}" AS version`];
-        if (colNames.includes(name_column)) select.push(`"${name_column}" AS name`);
+        const select = [`${ident(version_column)} AS version`];
+        if (colNames.includes(name_column)) select.push(`${ident(name_column)} AS name`);
         const r = await db.query(
-          `SELECT ${select.join(', ')} FROM "${tracking_schema}"."${tracking_table}" ORDER BY 1;`,
+          `SELECT ${select.join(', ')} FROM ${ident(tracking_schema)}.${ident(tracking_table)} ORDER BY 1;`,
         );
         return ok({ count: r.rowCount, migrations: r.rows });
       } catch (e) {

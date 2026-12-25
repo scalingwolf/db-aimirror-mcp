@@ -87,6 +87,28 @@ test('suggest_indexes', async () => {
   assert.equal((await admin.query("SELECT count(*)::int AS n FROM pg_indexes WHERE schemaname = 'mcp_kit' AND tablename = 'orders'")).rows[0].n, 1);
 });
 
+test('suggest_indexes: OR gives one index per column', async () => {
+  const r = (await call('suggest_indexes', { sql: "SELECT id FROM mcp_kit.orders WHERE status = 'refund' OR amount = 10" })).json;
+  const statements = r.suggestions.map((s) => s.statement);
+  assert.equal(statements.length, 2, statements.join('\n'));
+  assert.match(statements[0], /ON "mcp_kit"\."orders" \("status"\)$/);
+  assert.match(statements[1], /ON "mcp_kit"\."orders" \("amount"\)$/);
+});
+
+test('suggest_indexes skips a small table and keeps one without statistics', async () => {
+  await admin.query(`CREATE TABLE mcp_kit.tiny (id int, status text); INSERT INTO mcp_kit.tiny VALUES (1, 'a'), (2, 'b'); ANALYZE mcp_kit.tiny;
+    CREATE TABLE mcp_kit.fresh (id int, status text);`);
+  try {
+    const small = (await call('suggest_indexes', { sql: "SELECT * FROM mcp_kit.tiny WHERE status = 'a'" })).json;
+    assert.deepEqual(small.suggestions, []);
+    assert.match(small.note, /mcp_kit\.tiny[\s\S]*fewer than 5,000 rows/);
+    const fresh = (await call('suggest_indexes', { sql: "SELECT * FROM mcp_kit.fresh WHERE status = 'a'" })).json;
+    assert.match(fresh.suggestions[0].statement, /ON "mcp_kit"\."fresh" \("status"\)/);
+  } finally {
+    await admin.query('DROP TABLE mcp_kit.tiny, mcp_kit.fresh');
+  }
+});
+
 test('profile_table finds the planted problems', async () => {
   const { json, text } = await call('profile_table', { schema: 'mcp_kit', table: 'customers' });
   assert.ok(json, text);
@@ -150,12 +172,49 @@ test('check_migration requires a top-level WHERE on UPDATE and DELETE', () => {
   ]) assert.deepEqual(levels(sql), [], sql);
 });
 
+test('check_migration: dropped schemas, hidden data loss, CASCADE and switched-off protection', async () => {
+  const levels = (sql) => reviewMigration(sql).findings.filter((f) => f.statement).map((f) => f.level);
+  const risky = {
+    'DROP SCHEMA s': ['danger'], 'DROP DATABASE d': ['danger'],
+    'ALTER TABLE a DROP b': ['danger'], 'ALTER TABLE a ADD COLUMN c int, DROP IF EXISTS b': ['danger'],
+    'UPDATE a SET x = (SELECT y FROM b WHERE b.id = a.id)': ['danger'],
+    'WITH gone AS (DELETE FROM a RETURNING *) SELECT count(*) FROM gone WHERE true': ['danger'],
+    'WITH ids AS (SELECT id FROM b WHERE b.old) DELETE FROM a': ['danger'],
+    'DROP TABLE a CASCADE': ['danger', 'danger'], 'TRUNCATE a CASCADE': ['danger', 'danger'], 'ALTER TABLE a DROP COLUMN b CASCADE': ['danger', 'danger'],
+    'ALTER TABLE a DISABLE TRIGGER ALL': ['warning'], 'ALTER TABLE a DISABLE ROW LEVEL SECURITY': ['warning'],
+  };
+  for (const [sql, expected] of Object.entries(risky)) assert.deepEqual(levels(sql), expected, sql);
+  for (const sql of ['CREATE SCHEMA s', "ALTER DATABASE d SET timezone = 'UTC'", 'ALTER TABLE a DROP CONSTRAINT c', 'ALTER TABLE a ALTER COLUMN b DROP DEFAULT', 'ALTER TABLE a ALTER b DROP NOT NULL',
+    'UPDATE a SET x = (SELECT y FROM b WHERE b.id = a.id) WHERE a.id > 3', 'WITH ids AS (SELECT id FROM b) DELETE FROM a WHERE id IN (SELECT id FROM ids)', 'SELECT * FROM a FOR UPDATE',
+    'CREATE TABLE b (id int REFERENCES a ON DELETE CASCADE)', 'ALTER TABLE b DROP CONSTRAINT f, ADD CONSTRAINT f FOREIGN KEY (x) REFERENCES a (id) ON DELETE CASCADE NOT VALID',
+    'ALTER TABLE a ENABLE TRIGGER ALL', 'ALTER TABLE a ENABLE ROW LEVEL SECURITY']) assert.deepEqual(levels(sql), [], sql);
+  const r = (await call('check_migration', { sql: 'drop schema public cascade' })).json;
+  assert.equal(r.highest_risk, 'danger');
+});
+
 test('schema_snapshot compares two schemas', async () => {
   const other = (await call('schema_snapshot', { schema: 'mcp_kit2' })).json.objects;
   const r = (await call('schema_snapshot', { schema: 'mcp_kit', compare_with: other })).json;
   assert.deepEqual([r.same, r.only_here, r.only_there, r.different], [false, ['orders'], [], ['customers', 'empty_one']]);
   const self = (await call('schema_snapshot', { schema: 'mcp_kit' })).json.objects;
   assert.equal((await call('schema_snapshot', { schema: 'mcp_kit', compare_with: self })).json.same, true);
+});
+
+test('schema_snapshot sees policies, row security, triggers and enum values', async () => {
+  await admin.query(`CREATE SCHEMA kit_snap; CREATE TABLE kit_snap.t (id int); CREATE TYPE kit_snap.mood AS ENUM ('ok');
+    CREATE FUNCTION kit_snap.f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE TRIGGER tr BEFORE INSERT ON kit_snap.t FOR EACH ROW EXECUTE FUNCTION kit_snap.f();`);
+  const changes = ['CREATE POLICY p ON kit_snap.t USING (id > 0)', 'ALTER TABLE kit_snap.t ENABLE ROW LEVEL SECURITY', 'DROP TRIGGER tr ON kit_snap.t', "ALTER TYPE kit_snap.mood ADD VALUE 'sad'"];
+  try {
+    for (const change of changes) {
+      const before = (await call('schema_snapshot', { schema: 'kit_snap' })).json.objects;
+      await admin.query(change);
+      const r = (await call('schema_snapshot', { schema: 'kit_snap', compare_with: before })).json;
+      assert.equal(r.same, false, change);
+      assert.deepEqual(r.different, [change.includes('TYPE') ? 'mood' : 't'], change);
+    }
+  } finally {
+    await admin.query('DROP SCHEMA kit_snap CASCADE');
+  }
 });
 
 test('agent_role_sql creates a role that PostgreSQL really limits', async () => {
@@ -308,4 +367,27 @@ test('backup_check tells a healthy archive from a failing or missing one', async
   const real = await call('backup_check');
   assert.ok(!real.isError, real.text);
   assert.match(real.json.not_visible_from_here, /pg_dump/);
+});
+
+test('undo_script takes back a renamed enum value, and explains why a new one stays', async () => {
+  await admin.query(`DROP SCHEMA IF EXISTS kit_enum CASCADE; CREATE SCHEMA kit_enum; CREATE TYPE kit_enum.mood AS ENUM ('good', 'it''s fine')`);
+  const labels = async () => (await admin.query('SELECT enum_range(NULL::kit_enum.mood)::text AS v')).rows[0].v;
+  try {
+    const before = await labels();
+    const migration = "ALTER TYPE kit_enum.mood RENAME VALUE 'it''s fine' TO 'ok'";
+    const r = (await call('undo_script', { sql: migration })).json;
+    assert.equal(r.complete, true, JSON.stringify(r));
+    await admin.query(migration);
+    await admin.query(r.undo_sql);
+    assert.equal(await labels(), before);
+    const added = (await call('undo_script', { sql: "ALTER TYPE kit_enum.mood ADD VALUE IF NOT EXISTS 'bad' BEFORE 'good'" })).json;
+    assert.equal(added.complete, false);
+    assert.match(added.cannot_be_undone[0].why, /cannot remove.*new type.*column/i);
+    // Dropping a type that the script created takes its new values along.
+    const own = (await call('undo_script', { sql: "CREATE TYPE kit_enum.size AS ENUM ('s'); ALTER TYPE kit_enum.size ADD VALUE 'm'" })).json;
+    assert.equal(own.complete, true, JSON.stringify(own));
+    assert.equal(own.undo_sql, 'DROP TYPE kit_enum.size;');
+  } finally {
+    await admin.query('DROP SCHEMA kit_enum CASCADE');
+  }
 });

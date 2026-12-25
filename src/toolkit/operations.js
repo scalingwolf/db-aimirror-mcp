@@ -9,32 +9,39 @@ const strip = (sql) => sql
   .replace(/--[^\n]*/g, ' ').replace(/\/\*[\s\S]*?\*\//g, ' ')
   .replace(/\$(\w*)\$[\s\S]*?\$\1\$/g, "''").replace(/'(?:[^']|'')*'/g, "''");
 
-const stripParens = (sql) => {
-  let out = '';
-  let depth = 0;
-  let inIdent = false;
-  for (const ch of sql) {
-    if (ch === '"') {
-      inIdent = !inIdent;
-      if (depth === 0) out += ch;
-    } else if (!inIdent && ch === '(') {
-      if (depth === 0) out += ' ';
-      depth++;
-    } else if (!inIdent && ch === ')') {
-      if (depth > 0 && --depth === 0) out += ' ';
-    } else if (depth === 0) {
-      out += ch;
+// An UPDATE or DELETE, also one inside WITH, without a WHERE of its own. A WHERE inside a subquery does not limit it.
+function unboundedWrite(sql) {
+  const s = sql.replace(/"(?:[^"]|"")*"/g, '"x"'); // a quoted name can contain brackets
+  if (!/^(update|delete|with)\b/i.test(s)) return false;
+  for (const m of s.matchAll(/(?:^|[()])\s*(?:update|delete)\b/gi)) {
+    let depth = 0;
+    let own = '';
+    for (const ch of s.slice(m.index + m[0].length)) {
+      if (ch === '(') depth++;
+      else if (ch === ')' && --depth < 0) break;
+      own += depth === 0 ? ch : ' ';
     }
+    if (!/\bwhere\b/i.test(own)) return true;
   }
-  return out;
-};
+  return false;
+}
+
+// CASCADE in ON DELETE CASCADE or ON UPDATE CASCADE only describes a foreign key.
+const CASCADE = String.raw`(?<!\bon\s+(?:delete|update)\s+)\bcascade\b`;
 
 // level: danger = data loss or long outage, warning = blocks or can fail, info = worth knowing
 const RULES = [
   [/^drop\s+table\b/i, 'danger', 'Deletes the table and its data.', 'Rename it first, wait, then drop it after a backup.'],
+  [/^drop\s+schema\b/i, 'danger', 'Deletes the schema, and with CASCADE every table, view and function in it, with their data.', 'Take a backup first, and drop the objects inside one by one so you can see what goes.'],
+  [/^drop\s+database\b/i, 'danger', 'Deletes the whole database and all its data.', 'Take a backup first, and check the database name.'],
   [/^truncate\b/i, 'danger', 'Deletes every row.', 'Take a backup first.'],
-  [/^alter\s+table\b.*\bdrop\s+column\b/is, 'danger', 'Deletes the column and its data. Running code that still uses it will fail.', 'Deploy code that no longer uses the column first.'],
-  [(s) => /^(update|delete)\b/i.test(s) && !/\bwhere\b/i.test(stripParens(s)), 'danger', 'Has no WHERE, so it affects every row.', 'Add a WHERE clause, or work in batches.'],
+  [new RegExp(`^truncate\\b.*${CASCADE}`, 'is'), 'danger', 'CASCADE also empties every table that references this one, which the statement does not name.', 'Run it without CASCADE first: PostgreSQL then names the tables that depend on it.'],
+  [new RegExp(`^(drop\\b|alter\\b.*\\bdrop\\b).*${CASCADE}`, 'is'), 'danger', 'CASCADE also removes objects that depend on this one, such as views and foreign keys, which the statement does not name.', 'Run it without CASCADE first: PostgreSQL then names the objects that depend on it.'],
+  // DROP without COLUMN still drops a column, unless it drops a constraint or a column property.
+  [/^alter\s+table\b.*\bdrop\s+(?!(?:constraint|default|not\s+null|identity|expression)\b)/is, 'danger', 'Deletes the column and its data. Running code that still uses it will fail.', 'Deploy code that no longer uses the column first.'],
+  [{ test: unboundedWrite }, 'danger', 'Has no WHERE of its own, so it affects every row. A WHERE inside a subquery does not limit it.', 'Add a WHERE clause, or work in batches.'],
+  [/^alter\s+table\b.*\bdisable\s+trigger\b/is, 'warning', 'The trigger stops running, so whatever it does, such as audit rows or checks, no longer happens.', 'Enable it again in the same migration, or drop the trigger on purpose.'],
+  [/^alter\s+table\b.*\bdisable\s+row\s+level\s+security\b/is, 'warning', 'Its row-level security policies stop applying, so every role with access sees and changes every row.', 'Enable it again in the same migration, or fix the policy instead.'],
   [/^vacuum\s*(\(.*?\bfull\b.*?\)|full\b)|^cluster\b/is, 'danger', 'Rewrites the table and blocks all reads and writes meanwhile.', 'Use plain VACUUM, or a tool such as pg_repack.'],
   [/^alter\s+table\b.*\balter\s+(column\s+)?\S+\s+(set\s+data\s+)?type\b/is, 'danger', 'Often rewrites the whole table and blocks all reads and writes meanwhile.', 'Add a new column, copy the data in batches, then switch.'],
   [/^create\s+(unique\s+)?index\s+(?!concurrently\b)/i, 'warning', 'Blocks writes to the table until the index is built.', 'Use CREATE INDEX CONCURRENTLY, outside a transaction.'],
@@ -53,7 +60,7 @@ const RULES = [
 
 export function reviewMigration(sql) {
   const statements = strip(sql).split(';').map((s) => s.trim()).filter(Boolean);
-  const findings = statements.flatMap((s, i) => RULES.filter(([match]) => (typeof match === 'function' ? match(s) : match.test(s)))
+  const findings = statements.flatMap((s, i) => RULES.filter(([match]) => match.test(s))
     .map(([, level, problem, safer]) => ({ statement: i + 1, sql: s.slice(0, 200), level, problem, safer })));
   if (statements.some((s) => /^alter\s+table\b/i.test(s)) && !/\block_timeout\b/i.test(sql)) {
     findings.push({ statement: 0, level: 'info', problem: 'No lock_timeout is set, so waiting for a lock can block everyone behind it.', safer: "Start with SET lock_timeout = '5s' and retry if it fails." });
@@ -71,9 +78,17 @@ async function snapshot(schema) {
          FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped),
       (SELECT string_agg(pg_get_constraintdef(k.oid), ',' ORDER BY pg_get_constraintdef(k.oid)) FROM pg_constraint k WHERE k.conrelid = c.oid),
       (SELECT string_agg(regexp_replace(pg_get_indexdef(i.indexrelid), 'INDEX \\S+ ON', 'INDEX ON'), ',' ORDER BY regexp_replace(pg_get_indexdef(i.indexrelid), 'INDEX \\S+ ON', 'INDEX ON')) FROM pg_index i WHERE i.indrelid = c.oid),
-      CASE WHEN c.relkind IN ('v','m') THEN pg_get_viewdef(c.oid) END)) AS hash
+      CASE WHEN c.relkind IN ('v','m') THEN pg_get_viewdef(c.oid) END,
+      concat_ws(':', c.relrowsecurity, c.relforcerowsecurity),
+      (SELECT string_agg(concat_ws(':', p.polname, p.polcmd, p.polpermissive, p.polroles::regrole[]::text, pg_get_expr(p.polqual, p.polrelid), pg_get_expr(p.polwithcheck, p.polrelid)), ',' ORDER BY p.polname)
+         FROM pg_policy p WHERE p.polrelid = c.oid),
+      (SELECT string_agg(concat_ws(':', t.tgenabled, pg_get_triggerdef(t.oid)), ',' ORDER BY t.tgname) FROM pg_trigger t WHERE t.tgrelid = c.oid AND NOT t.tgisinternal))) AS hash
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname = $1 AND c.relkind IN ('r','p','v','m','f') ORDER BY 1`, [schema]);
+    WHERE n.nspname = $1 AND c.relkind IN ('r','p','v','m','f')
+    UNION ALL
+    SELECT t.typname, md5('enum|' || (SELECT string_agg(e.enumlabel, ',' ORDER BY e.enumsortorder) FROM pg_enum e WHERE e.enumtypid = t.oid))
+    FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+    WHERE n.nspname = $1 AND t.typtype = 'e' ORDER BY 1`, [schema]);
   return Object.fromEntries(list.map((r) => [r.name, r.hash]));
 }
 
@@ -103,9 +118,9 @@ export function register(mcp, { approvals }) {
   mcp.tool(
     'schema_snapshot',
     'Find out whether a schema is the same in two databases, such as testing and production. Call it on the first database, then on the second with the first result as compare_with. '
-    + 'Without compare_with it returns objects: one fingerprint per table and view, made from its columns, defaults, constraints, indexes and view text. With it, it returns only_here, only_there and different. '
-    + 'It names what differs, not how: call describe_table on both for that. Rows, triggers, policies and functions are not compared. Use migration_diff to compare the migrations that ran.',
-    { schema: z.string().describe('Schema name, such as "public".'), compare_with: z.record(z.string(), z.string()).optional().describe('The "objects" value that schema_snapshot returned on the other database, unchanged: table names with their fingerprints.') },
+    + 'Without compare_with it returns objects: one fingerprint per table and view, made from its columns, defaults, constraints, indexes, view text, row-level security, policies and triggers, and one per enum type, made from its values. With it, it returns only_here, only_there and different. '
+    + 'It names what differs, not how: call describe_table on both for that. Rows and functions are not compared. Use migration_diff to compare the migrations that ran.',
+    { schema: z.string().describe('Schema name, such as "public".'), compare_with: z.record(z.string(), z.string()).optional().describe('The "objects" value that schema_snapshot returned on the other database, unchanged: table, view and enum names with their fingerprints.') },
     guarded('schema_snapshot', async ({ schema, compare_with }) => {
       const objects = await snapshot(schema);
       if (!compare_with) return ok({ schema, objects });

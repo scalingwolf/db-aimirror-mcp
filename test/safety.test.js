@@ -280,6 +280,25 @@ test('database_doctor reports real problems only', async () => {
   assert.deepEqual(Object.keys(skipped).filter((k) => k !== 'slowest_queries'), []);
 });
 
+test('database_doctor does not report indexes that differ only by collation', async () => {
+  await admin.query(`CREATE SCHEMA mcp_collation;
+    CREATE TABLE mcp_collation.names (name text);
+    CREATE INDEX names_c ON mcp_collation.names (name COLLATE "C");
+    CREATE INDEX names_posix ON mcp_collation.names (name COLLATE "POSIX");
+    CREATE INDEX names_a ON mcp_collation.names (name);
+    CREATE INDEX names_b ON mcp_collation.names (name)`);
+  const { call } = await connect();
+  try {
+    const groups = (JSON.parse((await call('database_doctor')).text).findings.duplicate_indexes?.items || [])
+      .filter((i) => i.table.startsWith('mcp_collation.'))
+      .map((i) => i.indexes.map((x) => x.replace(/^.*\./, '')).sort());
+    // Only the true duplicate pair is reported; the two collations are not.
+    assert.deepEqual(groups, [['names_a', 'names_b']]);
+  } finally {
+    await admin.query('DROP SCHEMA mcp_collation CASCADE');
+  }
+});
+
 test('database_doctor lists constraints that were never verified', async () => {
   await admin.query(`CREATE SCHEMA mcp_unverified;
     CREATE TABLE mcp_unverified.a (id int PRIMARY KEY, n int);
