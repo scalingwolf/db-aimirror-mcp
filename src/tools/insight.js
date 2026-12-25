@@ -43,7 +43,7 @@ const CHECKS = {
     SELECT i.indrelid::regclass::text AS table, array_agg(i.indexrelid::regclass::text) AS indexes
     FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE ${USER_SCHEMAS}
-    GROUP BY i.indrelid, i.indkey::text, i.indclass::text, i.indoption::text, i.indisunique,
+    GROUP BY i.indrelid, i.indkey::text, i.indclass::text, i.indcollation::text, i.indoption::text, i.indisunique,
       coalesce(pg_get_expr(i.indexprs, i.indrelid), ''), coalesce(pg_get_expr(i.indpred, i.indrelid), '')
     HAVING count(*) > 1 LIMIT 50`,
   unused_indexes: `
