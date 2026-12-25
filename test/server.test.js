@@ -40,8 +40,9 @@ before(async () => {
   await admin.query(`DROP SCHEMA IF EXISTS mcp_test CASCADE; CREATE SCHEMA mcp_test;
     CREATE TABLE mcp_test.items (id serial PRIMARY KEY, name text);
     INSERT INTO mcp_test.items (name) VALUES ('a'), ('b');`);
-  ro = await startServer(34101);
-  rw = await startServer(34102, { ALLOW_WRITE: 'true' });
+  // Below 32768: Linux hands out higher ports to outgoing connections, so one of those can be taken.
+  ro = await startServer(24101);
+  rw = await startServer(24102, { ALLOW_WRITE: 'true' });
 });
 after(async () => {
   for (const s of servers) { await s.client?.close(); s.child.kill(); }
@@ -51,20 +52,20 @@ after(async () => {
 
 test('requests without a valid key are rejected', async () => {
   for (const headers of [{}, { 'x-api-key': 'wrong' }]) {
-    const r = await fetch('http://127.0.0.1:34101/mcp', { method: 'POST', headers });
+    const r = await fetch('http://127.0.0.1:24101/mcp', { method: 'POST', headers });
     assert.equal(r.status, 401);
   }
 });
 
 test('API key in the query string is never logged', async () => {
-  await fetch('http://127.0.0.1:34101/mcp?key=super-secret-value', { method: 'POST' });
+  await fetch('http://127.0.0.1:24101/mcp?key=super-secret-value', { method: 'POST' });
   await new Promise((r) => setTimeout(r, 200));
   assert.match(ro.log, /POST \/mcp/);
   assert.doesNotMatch(ro.log, /super-secret-value/);
 });
 
 test('an error about a session never repeats what the visitor sent', async () => {
-  const res = await fetch('http://127.0.0.1:34101/message?sessionId=%3Cscript%3Ealert(1)%3C/script%3E', { method: 'POST' });
+  const res = await fetch('http://127.0.0.1:24101/message?sessionId=%3Cscript%3Ealert(1)%3C/script%3E', { method: 'POST' });
   assert.equal(res.status, 400);
   assert.match(res.headers.get('content-type'), /^text\/plain/);
   assert.doesNotMatch(await res.text(), /script/);
@@ -255,7 +256,7 @@ test('describe_table returns accurate composite FKs, handles duplicate constrain
   const readerUrl = new URL(DATABASE_URL);
   readerUrl.username = 'mcp_test_reader';
   readerUrl.password = 'reader-pass';
-  const readerServer = await startServer(34103, { DATABASE_URL: readerUrl.toString() });
+  const readerServer = await startServer(24103, { DATABASE_URL: readerUrl.toString() });
 
   const parse = (r) => {
     assert.ok(!r.isError, r.content[0].text);
@@ -340,7 +341,7 @@ test('list_sequences returns last_value, or null when unused or unreadable', asy
   const readerUrl = new URL(DATABASE_URL);
   readerUrl.username = 'mcp_test_seq_reader';
   readerUrl.password = 'seq-pass';
-  const readerServer = await startServer(34104, { DATABASE_URL: readerUrl.toString() });
+  const readerServer = await startServer(24104, { DATABASE_URL: readerUrl.toString() });
 
   const parse = (r) => {
     assert.ok(!r.isError, r.content[0].text);

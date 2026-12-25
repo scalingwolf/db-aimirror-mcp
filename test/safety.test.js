@@ -230,7 +230,7 @@ test('approve mode: multi-statement and session commands are refused without ask
 });
 
 test('approve mode also works over HTTP', async () => {
-  const port = '34103';
+  const port = '24103';
   const child = spawn(process.execPath, ['src/server.js'], {
     env: { ...process.env, DATABASE_URL, PORT: port, MCP_API_KEY: 'k', ALLOW_WRITE: 'approve' }, stdio: 'ignore',
   });
