@@ -357,6 +357,7 @@ There are [more than 70 small tasks to pick from](https://github.com/scalingwolf
 <a href="https://github.com/moaedsamer"><img src="https://github.com/moaedsamer.png?size=96" width="48" height="48" alt="moaedsamer" title="moaedsamer"></a>
 <a href="https://github.com/jay23606"><img src="https://github.com/jay23606.png?size=96" width="48" height="48" alt="jay23606" title="jay23606"></a>
 <a href="https://github.com/psathishkumar3113-del"><img src="https://github.com/psathishkumar3113-del.png?size=96" width="48" height="48" alt="psathishkumar3113-del" title="psathishkumar3113-del"></a>
+<a href="https://github.com/ysfce"><img src="https://github.com/ysfce.png?size=96" width="48" height="48" alt="ysfce" title="ysfce"></a>
 
 Everyone whose pull request is merged is added here.
 
