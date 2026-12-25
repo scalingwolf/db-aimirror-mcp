@@ -2,6 +2,8 @@
 
 A self-hosted [MCP](https://modelcontextprotocol.io) server that lets AI agents work with your databases. They can read PostgreSQL, Supabase, MySQL, MariaDB and SQLite, and (optionally) change PostgreSQL. [What works where](#other-databases). It runs over stdio, Streamable HTTP or legacy SSE.
 
+<a href="https://www.producthunt.com/products/ai-mirror-2?launch=ai-mirror-4"><img src="https://api.producthunt.com/widgets/embed-image/v1/featured.svg?post_id=1380845&amp;theme=light" alt="AI Mirror on Product Hunt" width="250" height="54"></a>
+
 **[Try the live demo](https://aimirror.thola.ai)** with an invented shop. There's nothing to install.
 
 **See what the agent does.** [The mirror](#the-mirror) shows every step live in 3D, with the reason the agent gives for it.
