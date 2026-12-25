@@ -339,7 +339,7 @@ The old images keep working and get no updates: `postgres-aimirror-mcp` stays at
 
 ## Contributing
 
-There are [60 small tasks to pick from](https://github.com/scalingwolf/db-aimirror-mcp/issues/155). Most are a few lines of code and a test. [CONTRIBUTING.md](CONTRIBUTING.md) says how to start.
+There are [more than 70 small tasks to pick from](https://github.com/scalingwolf/db-aimirror-mcp/issues/155). Most are a few lines of code and a test. [CONTRIBUTING.md](CONTRIBUTING.md) says how to start.
 
 ## Contributors
 
