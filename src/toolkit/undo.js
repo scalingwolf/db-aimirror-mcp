@@ -94,7 +94,16 @@ async function undoStatement(s, created) {
     const old = await one('SELECT pg_get_indexdef(indexrelid) AS def FROM pg_index WHERE indexrelid = to_regclass($1)', [m[1]]);
     return old ? { undo: `${old.def.replace(/\bINDEX\b/, 'INDEX CONCURRENTLY')};`, note: 'Building it again can take long. CONCURRENTLY cannot run inside a transaction.' } : { cannot: `The index ${m[1]} was not found in this database.` };
   }
-  if ((m = s.match(re('CREATE (SCHEMA|SEQUENCE|TYPE|EXTENSION) (?:IF NOT EXISTS )?NAME')))) return await exists(EXISTS[m[1].toUpperCase()], m[2]) ? ALREADY(m[2]) : { undo: `DROP ${m[1].toUpperCase()} ${m[2]};` };
+  if ((m = s.match(re('CREATE (SCHEMA|SEQUENCE|TYPE|EXTENSION) (?:IF NOT EXISTS )?NAME')))) {
+    if (await exists(EXISTS[m[1].toUpperCase()], m[2])) return ALREADY(m[2]);
+    if (m[1].toUpperCase() === 'TYPE') created.add(m[2]);
+    return { undo: `DROP ${m[1].toUpperCase()} ${m[2]};` };
+  }
+  if ((m = s.match(re('ALTER TYPE NAME ADD VALUE\\b')))) {
+    if (created.has(m[1])) return { undo: '' };
+    return { cannot: `PostgreSQL cannot remove a value from an enum. Instead, make a new type without it, change the column to that type with ALTER TABLE ... ALTER COLUMN ... TYPE, and drop ${m[1]}. Rows that hold the new value have to be changed first.` };
+  }
+  if ((m = s.match(re("ALTER TYPE NAME RENAME VALUE ('(?:[^']|'')*') TO ('(?:[^']|'')*')")))) return { undo: `ALTER TYPE ${m[1]} RENAME VALUE ${m[3]} TO ${m[2]};` };
   if ((m = s.match(re('ALTER INDEX (?:IF EXISTS )?NAME RENAME TO NAME')))) return { undo: `ALTER INDEX ${sibling(m[1], m[2])} RENAME TO ${last(m[1])};` };
   if ((m = s.match(/^GRANT\s+([\s\S]+?)\s+TO\s+([\s\S]+?)(?:\s+WITH\s+GRANT\s+OPTION)?$/i))) return { undo: `REVOKE ${m[1]} FROM ${m[2]};`, note: 'Only right if the permission was not there before.' };
   if (/^(DROP\s+TABLE|TRUNCATE|DELETE|UPDATE|DROP\s+SCHEMA)\b/i.test(s)) return LOST('Removes or overwrites rows.');

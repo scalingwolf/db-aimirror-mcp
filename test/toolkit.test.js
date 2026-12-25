@@ -368,3 +368,26 @@ test('backup_check tells a healthy archive from a failing or missing one', async
   assert.ok(!real.isError, real.text);
   assert.match(real.json.not_visible_from_here, /pg_dump/);
 });
+
+test('undo_script takes back a renamed enum value, and explains why a new one stays', async () => {
+  await admin.query(`DROP SCHEMA IF EXISTS kit_enum CASCADE; CREATE SCHEMA kit_enum; CREATE TYPE kit_enum.mood AS ENUM ('good', 'it''s fine')`);
+  const labels = async () => (await admin.query('SELECT enum_range(NULL::kit_enum.mood)::text AS v')).rows[0].v;
+  try {
+    const before = await labels();
+    const migration = "ALTER TYPE kit_enum.mood RENAME VALUE 'it''s fine' TO 'ok'";
+    const r = (await call('undo_script', { sql: migration })).json;
+    assert.equal(r.complete, true, JSON.stringify(r));
+    await admin.query(migration);
+    await admin.query(r.undo_sql);
+    assert.equal(await labels(), before);
+    const added = (await call('undo_script', { sql: "ALTER TYPE kit_enum.mood ADD VALUE IF NOT EXISTS 'bad' BEFORE 'good'" })).json;
+    assert.equal(added.complete, false);
+    assert.match(added.cannot_be_undone[0].why, /cannot remove.*new type.*column/i);
+    // Dropping a type that the script created takes its new values along.
+    const own = (await call('undo_script', { sql: "CREATE TYPE kit_enum.size AS ENUM ('s'); ALTER TYPE kit_enum.size ADD VALUE 'm'" })).json;
+    assert.equal(own.complete, true, JSON.stringify(own));
+    assert.equal(own.undo_sql, 'DROP TYPE kit_enum.size;');
+  } finally {
+    await admin.query('DROP SCHEMA kit_enum CASCADE');
+  }
+});
