@@ -1,6 +1,6 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 const sqlite = await import('node:sqlite').catch(() => undefined);
 const skip = sqlite ? false : 'needs Node.js 22.13 or later';
@@ -62,4 +62,11 @@ test('demo: only the prepared questions, one at a time', { skip }, async () => {
 test('demo: many visitors at once all get an answer', { skip }, async () => {
   const all = await Promise.all(Array.from({ length: 60 }, (_, i) => ask(i % 4, (0xc000 + i).toString(16).padStart(8, '0'))));
   assert.deepEqual([...new Set(all.map((r) => r.status))], [200]);
+});
+
+test('a port that is taken: says so and exits with 1', { skip }, () => {
+  const r = spawnSync(process.execPath, ['src/server.js', '--demo'], { env: { ...process.env, PORT: String(PORT) }, encoding: 'utf8', timeout: 10_000 });
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, new RegExp(`Port ${PORT} is already in use.*PORT=${PORT + 1}`));
+  assert.doesNotMatch(r.stdout, /listening/);
 });
