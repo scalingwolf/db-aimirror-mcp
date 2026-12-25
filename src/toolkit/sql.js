@@ -76,9 +76,13 @@ function disjuncts(filter) {
   return parts;
 }
 
+// Below this many rows PostgreSQL reads the table in one step and would not use an index. Same cutoff as explain in src/mirror/insight.js.
+const SMALL_TABLE_ROWS = 5000;
+
 export async function indexIdeas(sql, params) {
   const plan = await planOf(sql, params);
   const suggestions = [];
+  const skipped = [];
   for (const node of walk(plan)) {
     if (node['Node Type'] !== 'Seq Scan' || !node.Filter) continue;
     const [table] = await rows(`SELECT n.nspname AS schema, c.reltuples::bigint AS rows, array_agg(a.attname::text) AS columns
@@ -86,6 +90,13 @@ export async function indexIdeas(sql, params) {
       WHERE c.relname = $1 AND pg_table_is_visible(c.oid) OR c.oid = to_regclass($2)
       GROUP BY 1, 2 LIMIT 1`, [node['Relation Name'], sql.match(new RegExp(`"?\\w+"?\\."?${node['Relation Name']}"?`, 'i'))?.[0] ?? '']);
     if (!table) continue;
+    const name = `${table.schema}.${node['Relation Name']}`;
+    // reltuples is -1 when the table has never been analyzed; its size is unknown, so it still gets a suggestion.
+    const estimated = Number(table.rows);
+    if (estimated >= 0 && estimated < SMALL_TABLE_ROWS) {
+      if (!skipped.some((s) => s.table === name)) skipped.push({ table: name, estimated_rows: estimated });
+      continue;
+    }
     const seen = new Set();
     for (const part of disjuncts(node.Filter)) {
       const columns = indexColumns(part, new Set(table.columns));
@@ -94,7 +105,7 @@ export async function indexIdeas(sql, params) {
       if (seen.has(statement)) continue;
       seen.add(statement);
       suggestions.push({
-        table: `${table.schema}.${node['Relation Name']}`, table_rows: table.rows, expected_matches: node['Plan Rows'], filter: node.Filter,
+        table: name, table_rows: table.rows, expected_matches: node['Plan Rows'], filter: node.Filter,
         statement,
       });
     }
@@ -115,7 +126,7 @@ export async function indexIdeas(sql, params) {
       }
     }
   }
-  return { plan, suggestions, hypo };
+  return { plan, suggestions, skipped, hypo };
 }
 
 export function register(mcp) {
@@ -174,13 +185,19 @@ export function register(mcp) {
     'suggest_indexes',
     'Suggest indexes for one slow query. The query is planned, not run, and no index is created. Use explain to see the plan itself, and database_doctor to find missing indexes without a query. '
     + 'Returns the current cost and, for each table that is read in full with a filter, the CREATE INDEX statement. An empty list means that no such table was found. '
+    + 'Tables with fewer than 5,000 rows get no suggestion, and the note says why. '
     + 'With the hypopg extension each idea is also tested, with the cost before and after. Without it the ideas are untested, and a note says so.',
     { sql: z.string().describe('One complete statement, usually a SELECT, with real values instead of $1. The values can change the plan.') },
     guarded('suggest_indexes', async ({ sql }) => {
-      const { plan, suggestions, hypo } = await indexIdeas(sql);
+      const { plan, suggestions, skipped, hypo } = await indexIdeas(sql);
+      const notes = [];
+      if (!hypo) notes.push('Suggestions come from the filters in the plan and were not tested. Install hypopg to test them without building an index.');
+      if (skipped.length) {
+        notes.push(`No index suggested for ${skipped.map((s) => s.table).join(', ')}: the table has fewer than 5,000 rows, so PostgreSQL reads it in one step and would not use an index.`);
+      }
       return ok({
-        current_cost: plan['Total Cost'], suggestions,
-        note: hypo ? undefined : 'Suggestions come from the filters in the plan and were not tested. Install hypopg to test them without building an index.',
+        current_cost: plan['Total Cost'], suggestions, skipped,
+        note: notes.join(' ') || undefined,
       });
     }),
   );
