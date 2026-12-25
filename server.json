@@ -7,11 +7,11 @@
     "url": "https://github.com/scalingwolf/db-aimirror-mcp",
     "source": "github"
   },
-  "version": "5.4.2",
+  "version": "5.5.0",
   "packages": [
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/scalingwolf/db-aimirror-mcp:5.4.2",
+      "identifier": "ghcr.io/scalingwolf/db-aimirror-mcp:5.5.0",
       "runtimeHint": "docker",
       "transport": {
         "type": "stdio"

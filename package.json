@@ -1,7 +1,7 @@
 {
   "name": "db-aimirror-mcp",
   "mcpName": "io.github.scalingwolf/db-aimirror-mcp",
-  "version": "5.4.2",
+  "version": "5.5.0",
   "description": "MCP server for PostgreSQL, MySQL, SQLite and other databases that shows what the AI agent does, live in 3D. Read-only by default.",
   "main": "src/server.js",
   "bin": {
