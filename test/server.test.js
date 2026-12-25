@@ -438,3 +438,30 @@ test('list_triggers works with no filter, by schema, and by table', async () => 
     await admin.query('DROP SCHEMA IF EXISTS mcp_test_other CASCADE');
   }
 });
+
+test('the migration tools quote every name they are given', async () => {
+  const args = { tracking_schema: 'mcp_test', tracking_table: 'odd"name' };
+  await admin.query('CREATE TABLE mcp_test."odd""name" (version text PRIMARY KEY, name text)');
+  const ok = async (tool, a) => {
+    const r = await rw.call(tool, a);
+    assert.ok(!r.isError, r.content[0].text);
+    return JSON.parse(r.content[0].text);
+  };
+  await ok('apply_migration', { ...args, version: '7', name: 'quoted', sql: 'SELECT 1' });
+  const listed = await ok('list_migrations', { schema: 'mcp_test', table: 'odd"name', name_column: 'name' });
+  assert.equal(listed.probed[0].count, 1);
+  assert.equal((await ok('pending_migrations', { ...args, expected: [{ version: '7' }] })).pending_count, 0);
+  assert.equal((await ok('migration_diff', args)).count, 1);
+  // A column name that tries to read another table stays one (unknown) column name.
+  const sneaky = 'version" AS version FROM pg_catalog.pg_roles --';
+  for (const [tool, a] of [
+    ['list_migrations', { schema: 'mcp_test', table: 'odd"name', version_column: sneaky }],
+    ['list_migrations', { schema: 'mcp_test', table: 'odd"name', name_column: sneaky }],
+    ['pending_migrations', { ...args, expected: [], version_column: sneaky }],
+    ['migration_diff', { ...args, version_column: sneaky }],
+  ]) {
+    const r = await rw.call(tool, a);
+    assert.ok(r.isError, tool);
+    assert.match(r.content[0].text, /does not exist/, tool);
+  }
+});
