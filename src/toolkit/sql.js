@@ -43,6 +43,39 @@ function indexColumns(filter, columns) {
   return [...eq, ...(first ? [first] : [])].slice(0, 4);
 }
 
+// Index of the ')' that closes the '(' at position open, or -1. Quoted text is skipped.
+function closeAt(s, open) {
+  let depth = 0;
+  let quote = false;
+  for (let i = open; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) { if (ch === "'") quote = false; } else if (ch === "'") quote = true;
+    else if (ch === '(') depth++;
+    else if (ch === ')' && --depth === 0) return i;
+  }
+  return -1;
+}
+
+// Splits a filter at its top-level OR. Each alternative needs its own index,
+// because a single (a, b) index cannot serve "a = 1 OR b = 2" for the b half.
+function disjuncts(filter) {
+  let s = filter.trim();
+  while (s.startsWith('(') && closeAt(s, 0) === s.length - 1) s = s.slice(1, -1).trim();
+  const parts = [];
+  let depth = 0;
+  let quote = false;
+  let start = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) { if (ch === "'") quote = false; } else if (ch === "'") quote = true;
+    else if (ch === '(') depth++;
+    else if (ch === ')') depth--;
+    else if (depth === 0 && s.startsWith(' OR ', i)) { parts.push(s.slice(start, i)); start = i + 4; i += 3; }
+  }
+  parts.push(s.slice(start));
+  return parts;
+}
+
 export async function indexIdeas(sql, params) {
   const plan = await planOf(sql, params);
   const suggestions = [];
@@ -53,12 +86,18 @@ export async function indexIdeas(sql, params) {
       WHERE c.relname = $1 AND pg_table_is_visible(c.oid) OR c.oid = to_regclass($2)
       GROUP BY 1, 2 LIMIT 1`, [node['Relation Name'], sql.match(new RegExp(`"?\\w+"?\\."?${node['Relation Name']}"?`, 'i'))?.[0] ?? '']);
     if (!table) continue;
-    const columns = indexColumns(node.Filter, new Set(table.columns));
-    if (!columns.length) continue;
-    suggestions.push({
-      table: `${table.schema}.${node['Relation Name']}`, table_rows: table.rows, expected_matches: node['Plan Rows'], filter: node.Filter,
-      statement: `CREATE INDEX CONCURRENTLY ON ${ident(table.schema)}.${ident(node['Relation Name'])} (${columns.map(ident).join(', ')})`,
-    });
+    const seen = new Set();
+    for (const part of disjuncts(node.Filter)) {
+      const columns = indexColumns(part, new Set(table.columns));
+      if (!columns.length) continue;
+      const statement = `CREATE INDEX CONCURRENTLY ON ${ident(table.schema)}.${ident(node['Relation Name'])} (${columns.map(ident).join(', ')})`;
+      if (seen.has(statement)) continue;
+      seen.add(statement);
+      suggestions.push({
+        table: `${table.schema}.${node['Relation Name']}`, table_rows: table.rows, expected_matches: node['Plan Rows'], filter: node.Filter,
+        statement,
+      });
+    }
   }
   const [hypo] = await rows(`SELECT quote_ident(n.nspname) AS schema FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace WHERE extname = 'hypopg'`);
   if (hypo) {

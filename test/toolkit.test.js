@@ -87,6 +87,14 @@ test('suggest_indexes', async () => {
   assert.equal((await admin.query("SELECT count(*)::int AS n FROM pg_indexes WHERE schemaname = 'mcp_kit' AND tablename = 'orders'")).rows[0].n, 1);
 });
 
+test('suggest_indexes: OR gives one index per column', async () => {
+  const r = (await call('suggest_indexes', { sql: "SELECT id FROM mcp_kit.orders WHERE status = 'refund' OR amount = 10" })).json;
+  const statements = r.suggestions.map((s) => s.statement);
+  assert.equal(statements.length, 2, statements.join('\n'));
+  assert.match(statements[0], /ON "mcp_kit"\."orders" \("status"\)$/);
+  assert.match(statements[1], /ON "mcp_kit"\."orders" \("amount"\)$/);
+});
+
 test('profile_table finds the planted problems', async () => {
   const { json, text } = await call('profile_table', { schema: 'mcp_kit', table: 'customers' });
   assert.ok(json, text);
