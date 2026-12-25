@@ -264,7 +264,12 @@ app.all('/mcp', auth, relaxAcceptHeader, express.json(), async (req, res) => {
 });
 
 function startHttp() {
-  app.listen(PORT, () => {
+  // Express also calls this function when the server cannot start.
+  app.listen(PORT, (e) => {
+    if (e) {
+      console.error(e.code === 'EADDRINUSE' ? `Port ${PORT} is already in use. Set PORT to use another one, for example PORT=${Number(PORT) + 1}` : e.message);
+      process.exit(1);
+    }
     console.log(`DB AI Mirror MCP v${VERSION} listening on port ${PORT}`);
     if (DEMO) { console.log(`Demo with an invented shop. Open http://localhost:${PORT}/mirror/`); return; }
     console.log(`Mode: ${MODE}`);
