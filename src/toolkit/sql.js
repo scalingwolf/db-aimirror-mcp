@@ -4,14 +4,16 @@ import { checkCost } from '../safety/cost.js';
 import { describeError, err, guarded, ident, ok, rows, trimSql } from './common.js';
 
 // Strings and comments become blanks of the same length, so a position
-// found in the blanked SQL is the same position in the original. Strings keep
-// their quotes: SELECT '2' * price must not turn into SELECT * price.
+// found in the blanked SQL is the same position in the original. Strings and
+// quoted names keep their quotes: SELECT '2' * price must not turn into
+// SELECT * price.
 const emptied = (m) => `'${' '.repeat(m.length - 2)}'`;
 const blank = (sql) => sql
   .replace(/--[^\n]*/g, (m) => ' '.repeat(m.length))
   .replace(/\/\*[\s\S]*?\*\//g, (m) => ' '.repeat(m.length))
   .replace(/\$(\w*)\$[\s\S]*?\$\1\$/g, emptied)
-  .replace(/'(?:[^']|'')*'/g, emptied);
+  .replace(/'(?:[^']|'')*'/g, emptied)
+  .replace(/"(?:[^"]|"")*"/g, (m) => `"${' '.repeat(m.length - 2)}"`);
 
 // Index of the closing quote of the string starting at start, or -1.
 // In an E'...' string a backslash escapes the next character.
@@ -49,6 +51,48 @@ function hasLikeWithoutWildcard(sql, blanked) {
   return false;
 }
 
+// Dividing one whole number by another drops the fraction in PostgreSQL,
+// so count(*) / count(*) can turn a percentage into 0. Only flag count(...),
+// which always returns a whole number, divided directly by a whole-number
+// literal or another count(...). A decimal point or a cast on either side
+// may keep the fraction, so those are left alone, as are columns of unknown
+// type and counts multiplied by something that may already be decimal.
+function dividesByWholeNumber(tail) {
+  const division = tail.match(/^\s*\/\s*-?\s*/);
+  if (!division) return false;
+  let rest = tail.slice(division[0].length);
+  const count = rest.match(/^(?:pg_catalog\.)?count\s*\(/i);
+  if (count) {
+    const end = closeAt(rest, count[0].length - 1);
+    if (end < 0) return false;
+    rest = rest.slice(end + 1);
+  } else {
+    const literal = rest.match(/^\d[\d_]*/);
+    if (!literal) return false;
+    rest = rest.slice(literal[0].length);
+    if (/^(?:\.|e[+-]?\d|\w)/i.test(rest)) return false; // 3.0, 3e0 and 0x3::numeric are not plain whole numbers here
+  }
+  return !/^\s*::/.test(rest); // a cast may keep the fraction; do not guess
+}
+
+function hasWholeNumberDivision(s) {
+  for (const m of s.matchAll(/\bcount\s*\(/gi)) {
+    const before = s.slice(0, m.index);
+    if (/[*/%]\s*$/.test(before)) continue; // may already be decimal: 100.0 * count(*) / 3
+    const schema = before.match(/([\w"]+)\.\s*$/);
+    if (schema && schema[1].toLowerCase() !== 'pg_catalog') continue; // not the built-in count
+    let end = closeAt(s, m.index + m[0].length - 1);
+    if (end < 0) continue;
+    const filterOrOver = s.slice(end + 1).match(/^\s*(?:filter|over)\s*\(/i);
+    if (filterOrOver) {
+      const extraEnd = closeAt(s, end + filterOrOver[0].length);
+      if (extraEnd > end) end = extraEnd;
+    }
+    if (dividesByWholeNumber(s.slice(end + 1))) return true;
+  }
+  return false;
+}
+
 // Things that are legal SQL but often a mistake.
 export function lint(sql) {
   const s = blank(sql);
@@ -56,6 +100,7 @@ export function lint(sql) {
   if (/\bselect\s+\*/i.test(s)) notes.push('SELECT * returns every column. Name the ones you need.');
   if (/=\s*null\b/i.test(s) || /<>\s*null\b/i.test(s)) notes.push('Comparing with = NULL is never true. Use IS NULL.');
   if (hasLikeWithoutWildcard(sql, s)) notes.push('This LIKE pattern has no % or _ wildcard, so it matches one exact value only.');
+  if (hasWholeNumberDivision(s)) notes.push('Dividing whole numbers drops the fraction, so a percentage can become 0. Cast one side to numeric, as in count(*)::numeric, if you want the fraction.');
   if (/\bnot\s+in\s*\(\s*select\b/i.test(s)) notes.push('NOT IN (SELECT ...) returns nothing if the subquery contains a NULL. Use NOT EXISTS.');
   if (/\blimit\b/i.test(s) && !/\border\s+by\b/i.test(s)) notes.push('LIMIT without ORDER BY returns arbitrary rows.');
   if (/\bbetween\b[^;]*\b(date|timestamp)/i.test(s)) notes.push('BETWEEN includes both ends. For timestamps, >= start AND < end is safer.');

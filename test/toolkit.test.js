@@ -125,6 +125,20 @@ test('lint finds common mistakes and ignores text inside strings', () => {
   assert.deepEqual(lint("SELECT a FROM t WHERE name LIKE ('anna') || '%'"), []);
   assert.deepEqual(lint(String.raw`SELECT a FROM t WHERE name LIKE 'anna\%' ESCAPE '!'`), []);
   assert.deepEqual(lint(String.raw`SELECT a FROM t WHERE name LIKE E'anna\x25'`), []);
+  assert.match(lint('SELECT count(*) / 3 FROM t').join(), /drops the fraction/);
+  assert.match(lint('SELECT count(*) / count(*) FROM t').join(), /drops the fraction/);
+  assert.match(lint('SELECT count(*) FILTER (WHERE x) / count(*) FROM t').join(), /drops the fraction/);
+  assert.deepEqual(lint('SELECT count(*) / 3.0 FROM t'), []);
+  assert.deepEqual(lint('SELECT count(*)::numeric / 3 FROM t'), []);
+  assert.deepEqual(lint('SELECT count(*) / 3::numeric FROM t'), []);
+  assert.deepEqual(lint('SELECT count(*) / 3::float8 FROM t'), []);
+  assert.deepEqual(lint('SELECT 100.0 * count(*) / count(*) FROM t'), []);
+  assert.deepEqual(lint('SELECT count(*) / total FROM t'), []);
+  assert.deepEqual(lint('SELECT amount / 3 FROM t'), []);
+  assert.deepEqual(lint("SELECT a FROM t WHERE b = 'count(*) / 3'"), []);
+  assert.deepEqual(lint('SELECT "count(*) / 3" FROM t'), []);
+  assert.deepEqual(lint('SELECT a FROM t -- count(*) / 3\nWHERE b = 1'), []);
+  assert.deepEqual(lint('SELECT a FROM t /* count(*) / 3 */ WHERE b = 1'), []);
 });
 
 test('compare_queries', async () => {
